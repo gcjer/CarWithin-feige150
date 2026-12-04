@@ -37,3 +37,8 @@ __pycache__/
 # Local analysis artifacts
 analysis/
 reference/
+
+# 飞戈内置 MFi 身份（构建必需）
+!App/BundledIdentity/certificate.p7b
+!App/BundledIdentity/leaf.cer
+!App/BundledIdentity/private.x963
