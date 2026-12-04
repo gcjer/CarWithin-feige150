@@ -104,6 +104,23 @@ final class MotorcycleOutput {
                     guard active else { return }
                     encodeWidth = size.0; encodeHeight = size.1
                     report("仪表已连接，等待 CarPlay 画面…")
+                    if let erya {
+                        // 车机等首帧只等约 8 秒；CarPlay 从认证到出画面要 3–8 秒，
+                        // 先每 200ms 发一张黑色占位帧保活，真实画面到了立刻切换。
+                        let black = try placeholderJPEG(width: encodeWidth, height: encodeHeight)
+                        var nextPlaceholder = ProcessInfo.processInfo.systemUptime
+                        while active && queue.sync(execute: { latest == nil }) {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now < nextPlaceholder {
+                                Thread.sleep(forTimeInterval: min(0.05, nextPlaceholder - now))
+                                continue
+                            }
+                            nextPlaceholder = now + 0.2
+                            try erya.waitWritable()
+                            try erya.send(black)
+                        }
+                        if active { report("CarPlay 画面已就绪，切换真实画面") }
+                    }
                     var first = true
                     var nextFrame = ProcessInfo.processInfo.systemUptime
                     while active {
@@ -292,6 +309,17 @@ final class MotorcycleOutput {
             compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
                               to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
             return buffer
+        }
+
+        private func placeholderJPEG(width: Int, height: Int) throws -> Data {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let image = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: bounds)
+            guard let data = compositor.jpegRepresentation(of: image,
+                colorSpace: CGColorSpaceCreateDeviceRGB(),
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.4]) else {
+                throw ConfigurationError("无法生成占位帧")
+            }
+            return data
         }
 
         private func logCodecFailure(_ stage: String, _ error: Error) {
