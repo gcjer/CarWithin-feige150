@@ -14,8 +14,16 @@ final class EryaConnection: @unchecked Sendable {
     private var lastReply = ProcessInfo.processInfo.systemUptime
     private var began = ProcessInfo.processInfo.systemUptime
     private var frames = 0
+    private var videoIndex: UInt16 = 0
+    /// JPEG 逐帧 ACK；飞戈 H.264 不逐帧等 ACK。
+    private var requiresFrameACK = true
     private let log: (String) -> Void
     init(log: @escaping (String) -> Void) { self.log = log }
+
+    var mediaParameters: EryaProtocol.Parameters? {
+        condition.lock(); defer { condition.unlock() }
+        return parameters
+    }
 
     func start(local: String, target: String, videoPort: UInt16 = 11111, controlPort: UInt16 = 11113) throws -> (Int, Int) {
         do {
@@ -48,7 +56,12 @@ final class EryaConnection: @unchecked Sendable {
                 if let error { throw error }
                 if let ready {
                     let hex = ready.raw.map { String(format: "%02X", $0) }.joined(separator: " ")
-                    log("Erya negotiated \(ready.width)×\(ready.height) field9=\(ready.encoding); OK raw=[\(hex)]")
+                    log("Erya negotiated \(ready.width)×\(ready.height) portrait=\(ready.portraitWidth)×\(ready.portraitHeight) fps=\(ready.fps) bitrate=\(ready.bitrateBPS) isJPEG=\(ready.isJPEG); OK raw=[\(hex)]")
+                    requiresFrameACK = ready.isJPEG
+                    if !ready.isJPEG {
+                        try sendWidthHeight(width: ready.width, height: ready.height)
+                        log("Erya H.264 mode, width/height sent")
+                    }
                     return (ready.width, ready.height)
                 }
             }
@@ -137,17 +150,12 @@ final class EryaConnection: @unchecked Sendable {
                 condition.lock()
                 switch reply {
                 case .parameters(let p):
-                    // 凯越的 OK 包 offset 9 是编码（420）；飞戈同一位置是码率（3000）。
-                    // 超过 1000 的值按码率处理，仍然走 JPEG 420。
-                    if p.encoding != 420 && p.encoding < 1000 {
-                        failure = TailingError.protocolFailure("Erya 当前实验仅支持 JPEG 420，仪表返回 \(p.encoding)")
-                    } else if let old = parameters, old != p {
+                    // 凯越 offset 9 是编码 420；飞戈是码率 3000 + fps 30，帧走 H.264。
+                    if let old = parameters, old != p {
                         failure = TailingError.protocolFailure("Erya 参数改变，请重新连接")
                     } else {
                         parameters = p
-                        if p.encoding != 420 {
-                            log("Erya OK field9=\(p.encoding) 按码率处理，继续 JPEG 420")
-                        }
+                        log("Erya OK isJPEG=\(p.isJPEG) bitrate=\(p.bitrateBPS) fps=\(p.fps)")
                     }
                 case .event(let json):
                     if json["ack"] != nil { permit = true }
@@ -169,12 +177,36 @@ final class EryaConnection: @unchecked Sendable {
     func checkHealth() throws { condition.lock(); defer { condition.unlock() }; try checkLocked() }
     func waitWritable() throws {
         condition.lock(); defer { condition.unlock() }
+        try checkLocked()
+        guard requiresFrameACK else { return }
         let deadline = Date().addingTimeInterval(12)
         while !permit {
             try checkLocked()
             if !condition.wait(until: deadline) { throw TailingError.timeout("Erya 等待图片 ACK") }
         }
         try checkLocked()
+    }
+    func sendWidthHeight(width: Int, height: Int) throws {
+        condition.lock(); let socket = video; condition.unlock()
+        guard let socket else { throw TailingError.protocolFailure("Erya 画面通道未连接") }
+        try socket.write(EryaProtocol.widthHeight(width: width, height: height))
+    }
+    func sendH264(_ data: Data) throws {
+        condition.lock()
+        do { try checkLocked() } catch { condition.unlock(); throw error }
+        guard parameters?.isJPEG == false, let socket = video else {
+            condition.unlock(); throw TailingError.protocolFailure("Erya 未进入 H.264 模式")
+        }
+        if requiresFrameACK {
+            guard permit else { condition.unlock(); throw TailingError.protocolFailure("Erya 未取得发送许可") }
+            permit = false
+        }
+        let index = videoIndex; videoIndex &+= 1
+        let elapsed = UInt32(truncatingIfNeeded: UInt64(max(0, ProcessInfo.processInfo.systemUptime - began) * 1000))
+        frames += 1; let count = frames
+        condition.unlock()
+        try socket.write(try EryaProtocol.h264(data, milliseconds: elapsed, index: index))
+        if count == 1 || count % 100 == 0 { log("Erya H.264 sent frame=\(count) bytes=\(data.count) index=\(index)") }
     }
     func send(_ jpeg: Data) throws {
         condition.lock()

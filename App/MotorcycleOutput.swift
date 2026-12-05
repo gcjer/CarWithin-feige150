@@ -65,6 +65,8 @@ final class MotorcycleOutput {
         private let device: UUID?
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
+        private var eryaH264Encoder: H264Encoder?
+        private var eryaH264 = false
         private var parameters = VideoParameterSets(codec: .h264)
         private var waitingForIDR = true
         private var latest: CVPixelBuffer?
@@ -103,23 +105,41 @@ final class MotorcycleOutput {
                     else { throw ConfigurationError(CWL("请先扫描并选择仪表蓝牙。")) }
                     guard active else { return }
                     encodeWidth = size.0; encodeHeight = size.1
+                    eryaH264 = erya?.mediaParameters?.isJPEG == false
                     report("仪表已连接，等待 CarPlay 画面…")
                     if let erya {
-                        // 车机等首帧只等约 8 秒；CarPlay 从认证到出画面要 3–8 秒，
-                        // 先每 200ms 发一张黑色占位帧保活，真实画面到了立刻切换。
-                        let black = try placeholderJPEG(width: encodeWidth, height: encodeHeight)
-                        var nextPlaceholder = ProcessInfo.processInfo.systemUptime
-                        while active && queue.sync(execute: { latest == nil }) {
-                            let now = ProcessInfo.processInfo.systemUptime
-                            if now < nextPlaceholder {
-                                Thread.sleep(forTimeInterval: min(0.05, nextPlaceholder - now))
-                                continue
+                        if eryaH264 {
+                            // 飞戈 H.264：先发一帧黑色 IDR，之后每 200ms 重发保活。
+                            if let black = blackPixelBuffer(width: encodeWidth, height: encodeHeight),
+                               let frame = encodeEryaH264(black, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true) {
+                                var nextPlaceholder = ProcessInfo.processInfo.systemUptime
+                                while active && queue.sync(execute: { latest == nil }) {
+                                    let now = ProcessInfo.processInfo.systemUptime
+                                    if now < nextPlaceholder {
+                                        Thread.sleep(forTimeInterval: min(0.05, nextPlaceholder - now))
+                                        continue
+                                    }
+                                    nextPlaceholder = now + 0.2
+                                    try erya.sendH264(frame.data)
+                                }
+                                if active { report("CarPlay 画面已就绪，切换真实 H.264") }
                             }
-                            nextPlaceholder = now + 0.2
-                            try erya.waitWritable()
-                            try erya.send(black)
+                        } else {
+                            // JPEG：每 200ms 发一张黑色占位帧保活。
+                            let black = try placeholderJPEG(width: encodeWidth, height: encodeHeight)
+                            var nextPlaceholder = ProcessInfo.processInfo.systemUptime
+                            while active && queue.sync(execute: { latest == nil }) {
+                                let now = ProcessInfo.processInfo.systemUptime
+                                if now < nextPlaceholder {
+                                    Thread.sleep(forTimeInterval: min(0.05, nextPlaceholder - now))
+                                    continue
+                                }
+                                nextPlaceholder = now + 0.2
+                                try erya.waitWritable()
+                                try erya.send(black)
+                            }
+                            if active { report("CarPlay 画面已就绪，切换真实画面") }
                         }
-                        if active { report("CarPlay 画面已就绪，切换真实画面") }
                     }
                     var first = true
                     var nextFrame = ProcessInfo.processInfo.systemUptime
@@ -129,9 +149,21 @@ final class MotorcycleOutput {
                         if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
                         let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
                         if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }
-                        nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(profile.fps)
+                        let targetFPS = eryaH264 ? 30 : profile.fps
+                        nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(targetFPS)
                         guard active else { break }
                         if yunmo != nil || shouqu != nil || erya != nil {
+                            if let erya, eryaH264 {
+                                let frame = queue.sync { () -> H264EncodedFrame? in
+                                    guard active, let image = latest else { return nil }
+                                    return encodeEryaH264(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
+                                }
+                                guard let frame else { continue }
+                                try erya.sendH264(frame.data)
+                                first = false
+                                report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264 · 30 FPS")
+                                continue
+                            }
                             try yunmo?.waitWritable(); try erya?.waitWritable()
                             let jpeg: Data? = try queue.sync {
                                 guard active, let image = latest else { return nil }
@@ -290,6 +322,53 @@ final class MotorcycleOutput {
             }
         }
 
+        private func blackPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+            guard status == kCVReturnSuccess, let buffer else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                memset(base, 0, CVPixelBufferGetDataSize(buffer))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            return buffer
+        }
+
+        private func encodeEryaH264(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
+            do {
+                if eryaH264Encoder == nil {
+                    eryaH264Encoder = try H264Encoder(width: encodeWidth, height: encodeHeight,
+                                                      fps: 30, bitrate: 3_000_000) { [weak self] result in
+                        guard let self else { return }
+                        self.lock.withLock { self.encoded = result }
+                    }
+                    lastKeyframe = -.infinity
+                }
+                guard let encoder = eryaH264Encoder else { return nil }
+                let stamp = CMTime(seconds: now, preferredTimescale: 1_000_000)
+                try encoder.encode(try fittedImage(image), presentationTime: stamp,
+                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= 1)
+                encoder.complete()
+                let result = lock.withLock {
+                    defer { encoded = nil }
+                    return encoded
+                }
+                let frame = try result?.get()
+                if frame?.isKeyframe == true { lastKeyframe = now }
+                return frame
+            } catch H264EncoderError.frameDropped {
+                return nil
+            } catch {
+                eryaH264Encoder?.invalidate()
+                eryaH264Encoder = nil
+                lastKeyframe = -.infinity
+                lock.withLock { encoded = nil }
+                logCodecFailure("Erya H.264 编码", error)
+                return nil
+            }
+        }
+
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
             let width = encodeWidth, height = encodeHeight
             if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
@@ -344,6 +423,8 @@ final class MotorcycleOutput {
             decoder = nil
             encoder?.invalidate()
             encoder = nil
+            eryaH264Encoder?.invalidate()
+            eryaH264Encoder = nil
             latest = nil
         }
     }

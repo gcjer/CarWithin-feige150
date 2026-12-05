@@ -1,12 +1,18 @@
 import Foundation
 
-/// Erya wire format observed in KOVE Android 1.1.7. Experimental; no vehicle acceptance yet.
+/// Erya wire format observed in KOVE Android 1.1.7 and 南方智行.
+/// 飞戈的 OK 包比凯越多出竖屏宽高和码率，帧编码也分 JPEG / H.264。
 enum EryaProtocol {
     static let maximumPayload = 2 * 1024 * 1024
     struct Parameters: Equatable {
         let width: Int
         let height: Int
+        let portraitWidth: Int
+        let portraitHeight: Int
+        let fps: Int
+        let bitrateBPS: Int
         let encoding: Int
+        let isJPEG: Bool
         /// 车机 OK 包的原始 11 字节，飞戈的字段布局和凯越不一样，留着排查。
         let raw: [UInt8]
     }
@@ -21,10 +27,37 @@ enum EryaProtocol {
     static func appendLE(_ value: UInt32, to data: inout Data) {
         for i in 0..<4 { data.append(UInt8(truncatingIfNeeded: value >> (8 * i))) }
     }
+    static func appendLE(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(truncatingIfNeeded: value))
+        data.append(UInt8(truncatingIfNeeded: value >> 8))
+    }
     static func start(width: Int = 640, height: Int = 480) -> Data {
         let short = min(width, height), long = max(width, height)
         return packet(4, payload: Data([UInt8(truncatingIfNeeded: short), UInt8(truncatingIfNeeded: short >> 8),
                                        UInt8(truncatingIfNeeded: long), UInt8(truncatingIfNeeded: long >> 8)]))
+    }
+    /// 飞戈 H.264 帧：func 0 + u32 毫秒 + u16 帧序号 + u16 校验和 + Annex-B。
+    static func h264(_ h264: Data, milliseconds: UInt32, index: UInt16) throws -> Data {
+        guard !h264.isEmpty, h264.count <= maximumPayload - 8 else { throw TailingError.protocolFailure("Erya H.264 长度异常") }
+        var body = Data()
+        appendLE(milliseconds, to: &body)
+        appendLE(index, to: &body)
+        appendLE(checksum16(h264), to: &body)
+        body.append(h264)
+        return packet(0, payload: body)
+    }
+    /// 飞戈宽高包：func 6 + u16 宽 + u16 高。
+    static func widthHeight(width: Int, height: Int) -> Data {
+        var body = Data()
+        appendLE(UInt16(truncatingIfNeeded: width), to: &body)
+        appendLE(UInt16(truncatingIfNeeded: height), to: &body)
+        return packet(6, payload: body)
+    }
+    /// 16 位字节和；飞戈固件不校验时也不影响。
+    static func checksum16(_ data: Data) -> UInt16 {
+        var sum: UInt16 = 0
+        for byte in data { sum = sum &+ UInt16(byte) }
+        return sum
     }
     static func jpeg(_ jpeg: Data, milliseconds: UInt32) throws -> Data {
         guard !jpeg.isEmpty, jpeg.count <= maximumPayload - 4 else { throw TailingError.protocolFailure("Erya JPEG 长度异常") }
@@ -36,11 +69,20 @@ enum EryaProtocol {
         if prefix == [0x4f, 0x4b] {
             let b = [UInt8](try read(11))
             func u16(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
-            let w = (u16(4) + 1) & ~1, h = (u16(6) + 1) & ~1
+            func even(_ value: Int) -> Int { (value + 1) & ~1 }
+            let w = even(u16(0)), h = even(u16(2))
+            let pw = even(u16(4)), ph = even(u16(6))
+            let fps = Int(b[8])
+            let raw9 = u16(9)
+            // 凯越 offset 9 = 420（JPEG）；飞戈 = 3000（H.264 码率 kbps）。
+            let isJPEG = raw9 == 420 || raw9 == 0
+            let bitrate = raw9 >= 1000 ? raw9 * 1000 : 0
             guard (16...2560).contains(w), (16...2560).contains(h), w * h <= 4_194_304 else {
                 throw TailingError.protocolFailure("Erya 仪表尺寸异常")
             }
-            return .parameters(Parameters(width: w, height: h, encoding: u16(9), raw: b))
+            return .parameters(Parameters(width: w, height: h, portraitWidth: pw, portraitHeight: ph,
+                                          fps: fps, bitrateBPS: bitrate, encoding: raw9,
+                                          isJPEG: isJPEG, raw: b))
         }
         guard prefix == [0xaa, 0xbb] else { throw TailingError.protocolFailure("Erya 响应帧头不匹配（需要 OK 或 AA BB CC）") }
         let header = [UInt8](try read(10))
