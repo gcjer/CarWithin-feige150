@@ -1,7 +1,7 @@
 # CarWithin · 南方飞戈 150（Erya）
 
 > 本仓库 fork 自 [gcjer/CarWithin-wuyang](https://github.com/gcjer/CarWithin-wuyang)，其上游是 [xmz28/CarWithin](https://github.com/xmz28/CarWithin)。
-> 目标：把 iPhone 上的 CarPlay 投到**南方飞戈 150** 的安卓车机，走 Erya（与凯越 / 官方「南方智行」同源）JPEG 通道。
+> 目标：把 iPhone 上的 CarPlay 投到**南方飞戈 150** 的安卓车机，走 Erya（与凯越 / 官方「南方智行」同源）H.264 / JPEG 通道。
 >
 > - 包名：`com.dabaodejian.CarWithinFeige150`
 > - 当前版本：**1.2.7（构建 50）**
@@ -12,6 +12,10 @@
 [![Platform: iOS 16.0+](https://img.shields.io/badge/iOS-16.0%2B-blue)](#下载与安装) [![Release](https://img.shields.io/github/v/release/dabaodejian/CarWithin-feige150?label=release)](https://github.com/dabaodejian/CarWithin-feige150/releases/latest)
 
 CarWithin 在同一台 iPhone 上启动、显示和投送本机 CarPlay。装上后可以在摩托车的仪表屏上看到并操作 iPhone 的导航、音乐等 CarPlay 应用。
+
+## 致谢
+
+- 抖音 **MIDGz**：提供飞戈 Erya 的 H.264 协商与帧格式思路，1.2.19 实机验证。
 
 ## 南方飞戈 150（本分支）
 
