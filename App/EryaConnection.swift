@@ -8,7 +8,8 @@ final class EryaConnection: @unchecked Sendable {
     private var closed = false
     private var failure: Error?
     private var parameters: EryaProtocol.Parameters?
-    private var permit = false
+    // 车机不会在收到第一帧之前发 ACK；首帧必须直接放行，否则占位帧永远发不出去。
+    private var permit = true
     private var controlSeen = false
     private var lastReply = ProcessInfo.processInfo.systemUptime
     private var began = ProcessInfo.processInfo.systemUptime
